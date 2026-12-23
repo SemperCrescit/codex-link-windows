@@ -177,11 +177,12 @@ class Link : Form
             throw new Exception("Codex 未识别代理开关。");
     }
 
-    static void Apply()
+    static void Apply(string expected = null)
     {
         if (File.Exists(state))
             throw new Exception("已保存原状态，请先恢复再设置。");
         string addr = Address();
+        if (expected != null && expected != addr) throw new Exception("代理地址已变化，请重新检测。");
         if (!Regex.IsMatch(addr, @"^127\.0\.0\.1:[1-9]\d{0,4}$"))
             throw new Exception("请先在 Clash 中配置本地系统代理地址。");
         int port = int.Parse(addr.Split(':')[1]);
@@ -299,14 +300,45 @@ class Link : Form
         }
     }
 
-    static async Task<string> Diagnose(Action<string> show, CT ct = default(CT), bool afterSetup = false)
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetBestInterface(uint dest, out uint index);
+    static string Route()
+    {
+        try {
+            uint idx;
+            if (GetBestInterface(0x01010101, out idx) == 0)
+                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                    if (nic.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv4)
+                        && nic.GetIPProperties().GetIPv4Properties().Index == idx)
+                        return nic.Name + (Regex.IsMatch(nic.Description + " " + nic.Name, @"(?i)tunnel|wintun|tun\b|clash|meta\b|mihomo") ? "（疑似 TUN）" : "");
+        } catch { }
+        return "未知";
+    }
+
+    class Result
+    {
+        public string address;
+        public int current, proxy;
+        public bool eligible { get { return current < 3 && proxy == 3 && address != null && !File.Exists(state); } }
+        public override string ToString()
+        {
+            string summary = "当前连接 " + current + "/3" + (address == null ? "" : "    本机代理 " + proxy + "/3") + "\r\n";
+            if (current == 3) return summary + "握手正常，未修改设置。若仍重连，请在故障时重测，并核对节点日志。";
+            if (address == null) return summary + "未识别本机代理，请检查 Windows 保存的 HTTP 或混合端口地址。";
+            if (proxy < 3) return summary + "备用连接也不稳定，未改设置。请检查分流、端口和节点的 WebSocket 支持。";
+            if (!eligible) return summary + "已有修复记录。请先重启应用，仍重连可恢复原状后再检测。";
+            return summary + "当前连接异常，本机代理可用。可选择「检测并修复重连」。";
+        }
+    }
+
+    static async Task<Result> Diagnose(Action<string> show, CT ct = default(CT))
     {
         string addr = Address();
         int port = 0;
         bool local = Regex.IsMatch(addr, @"^127\.0\.0\.1:[1-9]\d{0,4}$") && int.TryParse(addr.Split(':')[1], out port) && port <= 65535;
         string flag = await Task.Run(() => Flag(ct));
         ct.ThrowIfCancellationRequested();
-        string log = "系统代理：" + (EnabledProxy() == 1 ? "开" : "关") + "    Codex 跟随系统代理：" + flag + "\r\n" + (local ? "本机代理：" + addr : "未识别本机代理，仅检测当前配置") + "\r\n";
+        string log = "IPv4 选路参考（1.1.1.1）  " + Route() + "\r\n系统代理：" + (EnabledProxy() == 1 ? "开" : "关") + "    Codex 跟随系统代理：" + flag + "\r\n" + (local ? "本机代理：" + addr : "未识别本机代理，仅检测当前配置") + "\r\n";
         int current = 0, explicitOk = 0;
         for (int i = 1; i <= 3; i++)
         {
@@ -328,12 +360,20 @@ class Link : Form
         }
 
         show(log);
-        return "当前通过 " + current + "/3" + (local ? "，指定代理通过 " + explicitOk + "/3" : "，未识别本机代理") + "。\r\n" + (current == 3 && explicitOk == 3 && local ? (afterSetup ? "全部通过。请从托盘完全退出 ChatGPT / Codex，再重新打开。" : "全部通过。") : "检测未全部通过，请检查代理软件和节点后重试。");
+        return new Result { current=current, proxy=explicitOk, address=local ? addr : null };
+    }
+
+    static async Task<bool> Repair(string addr, Func<Task<bool>> verify)
+    {
+        await Task.Run(() => Apply(addr));
+        bool ok = false;
+        try { ok = await verify(); return ok; }
+        finally { if (!ok) Restore(); }
     }
 
     CTS cancel;
-    bool closing;
-    async void Inspect(bool afterSetup = false)
+    bool closing, writing;
+    async void Inspect(bool repair = true)
     {
         if (cancel != null)
         {
@@ -347,15 +387,33 @@ class Link : Form
         apply.Enabled = undo.Enabled = false;
         diagnose.Text = "停止检测";
         diagnose.Enabled = true;
-        status.Text = afterSetup ? "设置已保存，正在自动检测…" : "正在检测，不会修改设置。";
+        status.Text = "正在比较当前连接和本机代理，检测期间不修改设置。";
         report.Clear();
         try
         {
-            status.Text = await Diagnose(s => report.Text = s, cancel.Token, afterSetup);
+            var result = await Diagnose(s => report.Text = s, cancel.Token);
+            cancel.Token.ThrowIfCancellationRequested();
+            status.Text = result.ToString();
+            if (!repair || !result.eligible) return;
+            if (MessageBox.Show(this, "当前连接仅通过 " + result.current + "/3，本机代理 " + result.address +
+                " 通过 3/3。\n\n将开启 Windows 系统代理并让 Codex 跟随，其他应用也可能受影响。复测失败会尝试自动恢复。\n\n确认代理可信并修复？",
+                "修复五次重连", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            { status.Text = "已取消修复，设置未变。"; return; }
+            writing = true;
+            diagnose.Enabled = false;
+            diagnose.Text = "修复中…";
+            status.Text = "正在备份设置、应用代理并复测，请稍候。";
+            string before = report.Text + "\r\n修复后复测\r\n";
+            bool ok = await Repair(result.address, async () => {
+                var retest = await Diagnose(s => { report.Text = before + s; report.SelectionStart = report.TextLength; report.ScrollToCaret(); });
+                return retest.current == 3 && Address() == result.address && EnabledProxy() == 1;
+            });
+            status.Text = ok ? "修复后握手通过 3/3。请从托盘完全退出 ChatGPT / Codex，重开并重试原任务。" :
+                "复测未满足条件，已执行恢复。请检查节点和分流后再试。";
         }
         catch (OperationCanceledException)
         {
-            status.Text = afterSetup ? "已停止检测，设置仍保留。可点击「检测连接」重试。" : "已停止检测，设置未改变。";
+            status.Text = "已停止检测，设置未改变。";
             report.Text = Regex.Replace(report.Text, @"第 \d+ 轮检测中…$", "") + "检测已停止。";
         }
         catch (Exception e)
@@ -364,9 +422,9 @@ class Link : Form
         }
         finally
         {
-            cancel.Dispose();
+            writing = false; cancel.Dispose();
             cancel = null;
-            diagnose.Text = "检测连接";
+            diagnose.Text = "检测并修复重连";
             Sync();
             if (closing)
                 BeginInvoke(new Action(Close));
@@ -380,104 +438,70 @@ class Link : Form
     {
 
         diagnose.Enabled = true;
-        bool saved = File.Exists(state);
-        apply.Enabled = !saved;
-        undo.Enabled = saved;
+        apply.Enabled = true;
+        undo.Enabled = File.Exists(state);
     }
 
-    async void Act(bool on)
+    async void UndoRepair()
     {
+        writing = true;
         diagnose.Enabled = apply.Enabled = undo.Enabled = false;
-        report.Clear();
-        status.Text = on ? "正在检测代理并保存设置…" : "正在恢复…";
-        try
-        {
-            await Task.Run(() =>
-            {
-                if (on)
-                    Apply();
-                else
-                    Restore();
-            });
-            if (on) { Inspect(true); return; }
+        status.Text = "正在恢复…";
+        try {
+            await Task.Run(() => Restore());
             status.Text = "已恢复，请重启 ChatGPT / Codex。";
+            report.Clear();
         }
-        catch (Exception e)
-        {
-            status.Text = e.GetBaseException().Message;
-        }
-
-        Sync();
+        catch (Exception e) { status.Text = e.GetBaseException().Message; }
+        finally { writing = false; Sync(); }
     }
 
     Link()
     {
-        Text = "ChatGPT / Codex 连接助手 3.3";
+        Text = "CodexLink 4.1   /   重连修复";
         Font = new Font("Microsoft YaHei UI", 10);
+        ForeColor = Color.FromArgb(25,48,68);
         BackColor = Color.White;
-        ForeColor = Color.FromArgb(28, 46, 62);
         AutoScroll = true;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
-        ClientSize = new Size(612, 680);
-        var title = new Label
-        {
-            Text = "ChatGPT / Codex 连接助手",
-            Font = new Font(Font.FontFamily, 16, FontStyle.Bold)
-        };
-        title.SetBounds(24, 18, 410, 40);
-        var purpose = new Label {
-            Text = "主要用于解决代理设置导致的发消息时反复重连（1/5 到 5/5）问题。",
-            ForeColor = Color.Teal
-        };
-        purpose.SetBounds(26, 60, 560, 33);
-        Controls.Add(purpose);
-        desc.SetBounds(26, 101, 560, 155);
-        desc.Text = "1. 打开代理软件并开启代理。\n\n2. 点击「一键设置」，等待自动检测。\n    全部通过后，请从托盘完全退出 ChatGPT / Codex，再重新打开。\n    如有未通过的项目，请检查代理软件和节点，再点击「检测连接」。\n\n3. 如需恢复到修改前的状态，点击「恢复原状」，再重启 ChatGPT / Codex。";
-        var tip = new Label {
-            Text = "本机只需设置一次，无需每次重复设置。设置完成后即可关闭助手。",
-            BackColor = Color.FromArgb(230, 247, 245),
-            ForeColor = Color.FromArgb(0, 91, 83),
-            Font = new Font(Font.FontFamily, 10, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleCenter
-        };
-        tip.SetBounds(26, 254, 560, 42);
-        Controls.Add(tip);
-        status.SetBounds(26, 376, 560, 56);
-        status.Text = File.Exists(state) ? (EnabledProxy() == 1 ? "已有恢复记录，系统代理已开启。" : "系统代理已关闭。可先恢复再设置。") : "检测连接不会修改设置。设置或恢复后请重启 Codex。";
-        apply.SetBounds(26, 309, 180, 48);
-        undo.SetBounds(406, 309, 180, 48);
-        apply.Text = "一键设置";
+        ClientSize = new Size(670, 630);
+        var title = new Label { Text = "ChatGPT / Codex   五次重连修复", Font = new Font(Font.FontFamily, 16, FontStyle.Bold) };
+        title.SetBounds(24,17,610,40);
+        desc.SetBounds(26,65,618,105);
+        desc.Text = "代理可以正常上网，但发消息时反复出现 Reconnecting 1/5 到 5/5？\n\n保持代理软件运行，点击下方按钮。助手会比较两组连接，异常时尝试修复。\n修复后自动复测，未通过则尝试恢复原设置。";
+        diagnose.SetBounds(26,177,194,44);
+        apply.SetBounds(236,177,198,44);
+        undo.SetBounds(450,177,194,44);
+        diagnose.Text = "检测并修复重连";
+        apply.Text = "仅检测";
         undo.Text = "恢复原状";
-        apply.FlatStyle = FlatStyle.Flat;
-        apply.BackColor = Color.Teal;
-        apply.ForeColor = Color.White;
-        apply.Click += delegate
-        {
-            Act(true);
-        };
-        undo.Click += delegate
-        {
-            Act(false);
-        };
-        diagnose.SetBounds(216, 309, 180, 48);
-        diagnose.Text = "检测连接";
+        foreach (var btn in new [] { diagnose, apply, undo }) btn.FlatStyle = FlatStyle.Flat;
+        diagnose.BackColor = Color.Teal;
+        diagnose.ForeColor = Color.White;
+        status.SetBounds(26,237,618,76);
+        status.BackColor = Color.FromArgb(229,246,244);
+        status.Padding = new Padding(10,4,8,4);
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        status.Text = "系统代理" + (EnabledProxy()==1 ? "已开启" : "已关闭") + "    ·    IPv4 选路参考   " + Route() + "\r\n" +
+            (File.Exists(state) ? "已有恢复记录。可先检测，或恢复之前的设置。" : "先检测，发现可修复的异常后再确认修改。");
+        apply.Click += delegate { Inspect(false); }; undo.Click += delegate { UndoRepair(); };
         diagnose.Click += delegate
         {
             Inspect();
         };
-        report.SetBounds(26, 433, 560, 220);
+        report.SetBounds(26, 329, 618, 276);
         report.Multiline = true;
         report.ReadOnly = true;
         report.BackColor = Color.WhiteSmoke;
         report.ScrollBars = ScrollBars.Vertical;
-        report.Text = "点击「检测连接」比较当前配置与指定代理。\r\n共检测三轮 HTTP 和 WebSocket 握手。\r\n当前配置也可能已经使用代理。";
+        report.Text = "点击「检测并修复重连」比较当前配置与指定代理。\r\n共检测三轮 HTTP 和 WebSocket 握手。\r\n握手通过不代表长连接稳定。IPv4 选路仅供参考。";
         Controls.AddRange(new Control[] { title, desc, apply, undo, status, diagnose, report });
         Sync();
         FormClosing += delegate (object sender, FormClosingEventArgs e)
         {
-            e.Cancel = !apply.Enabled && !undo.Enabled;
+            e.Cancel = writing || cancel != null; if (writing) return;
             if (cancel != null)
             {
                 closing = true;
@@ -556,6 +580,21 @@ class Link : Form
                         Console.WriteLine(Read() == s && fake == i && !File.Exists(state) ? "PASS" : "FAIL");
                     }
 
+                fake = 0;
+                File.WriteAllText(cfg, "# test\n");
+                var sample = new Result { address=Address(), current=3, proxy=3 };
+                if (sample.eligible) throw new Exception("healthy");
+                sample.current = 2;
+                if (!sample.eligible) throw new Exception("eligible");
+                sample.proxy = 1;
+                if (sample.eligible) throw new Exception("unstable");
+                foreach (bool pass in new [] { false, true }) {
+                    bool done = Repair(Address(), () => Task.FromResult(pass)).GetAwaiter().GetResult();
+                    if (done != pass || File.Exists(state) != pass || fake != (pass ? 1 : 0)) throw new Exception("repair");
+                    if (pass) Restore();
+                    if (Read() != "# test\n") throw new Exception("rollback");
+                }
+                Console.WriteLine("REPAIR PASS");
                 File.WriteAllText(cfg, "# first\n");
                 Apply();
                 File.AppendAllText(cfg, "[other]\nvalue=7\n");
@@ -591,6 +630,9 @@ class Link : Form
         }
     }
 }
+
+
+
 
 
 
